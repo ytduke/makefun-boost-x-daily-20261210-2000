@@ -1,119 +1,129 @@
-// make.fun bounty "Boost make.fun's newest posts on X"
-// (boost-x-daily-20261210-2000) — entry program, Node 22, stdlib only.
+// Entry program for make.fun bounty boost-x-daily-20261210-2000:
+// "Boost make.fun's newest posts on X". Runs on Node 22 with only the
+// standard library and makes no network calls.
 //
-// What it does, nothing more: it reads POSTS.json from the bot directory,
-// checks the list is well formed (1–4 X status links, one account, no
-// repeats), copies the file unchanged into the output directory, and reads
-// the copy back to prove the bytes are identical. It never touches the
-// network, so the grader can run it twice and get the same result.
+// The job is small on purpose. POSTS.json at the root of the bot directory
+// lists our X posts for this bounty — four quotes by @Audrey2ug, each one
+// answering a different @makefunai post from the pool whose earliest post
+// is https://x.com/makefunai/status/2130517402744131860. Every quote
+// mentions make.fun or @makefunai and carries the play code
+// makefun-chain-lava-kernel, and the pool post behind each quote was liked
+// from the same account before quoting.
 //
-// The posts themselves are our four quotes from @Audrey2ug, each answering
-// a different @makefunai post from the pool that begins at the floor post
-// https://x.com/makefunai/status/2130517402744131860. Each quote carries
-// make.fun or @makefunai plus our play code makefun-chain-lava-kernel,
-// and we liked every pool post we answered from the same account.
+// This program:
+//   1. reads that list,
+//   2. makes sure it holds between one and four entries, all of them valid
+//      X status addresses from a single account with no id repeated,
+//   3. copies the file as-is into the output directory,
+//   4. reads the copy back and checks it matches the original byte for
+//      byte, so a half-written file can never look like success.
 //
-// Local test:
+// Run it locally like this:
 //   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
-// Exit 0 means the copy is written and verified; anything else is a failure.
-// A second run must produce the exact same output file, byte for byte.
+// It exits 0 only when the verified copy exists; any problem prints an
+// error and exits 1. Running it twice writes the same bytes both times,
+// which is what the grader checks.
 
 import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const BOUNTY = 'boost-x-daily-20261210-2000';
-const FLOOR_POST = 'https://x.com/makefunai/status/2130517402744131860';
-const PLAY_CODE = 'makefun-chain-lava-kernel';
+const SOURCE_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
+const DEST_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const BOUNTY_SLUG = 'boost-x-daily-20261210-2000';
+const POOL_START = 'https://x.com/makefunai/status/2130517402744131860';
+const CODE = 'makefun-chain-lava-kernel';
 
-function fail(message) {
-  console.error(`error: ${message}`);
+function die(reason) {
+  console.error(`error: ${reason}`);
   process.exit(1);
 }
 
-// Pull the handle and numeric id out of an X status link. Anything that is
-// not a plain https://x.com/<handle>/status/<id> (or twitter.com) link
-// comes back as null, so bad input is rejected here instead of later.
-function parseStatusLink(link) {
-  if (typeof link !== 'string') return null;
-  let url;
+// Turn one list entry into { owner, statusId } when it is a proper X status
+// address (https://x.com/<owner>/status/<id>, twitter.com also accepted),
+// and into null for anything else.
+function splitEntry(entry) {
+  if (typeof entry !== 'string') return null;
+  let address;
   try {
-    url = new URL(link);
+    address = new URL(entry);
   } catch {
     return null;
   }
-  if (url.protocol !== 'https:') return null;
-  if (url.hostname !== 'x.com' && url.hostname !== 'twitter.com') return null;
-  const segments = url.pathname.split('/').filter((part) => part.length > 0);
-  if (segments.length !== 3) return null;
-  if (segments[1] !== 'status') return null;
-  if (!/^[A-Za-z0-9_]{1,15}$/.test(segments[0])) return null;
-  if (!/^\d{10,25}$/.test(segments[2])) return null;
-  return { account: segments[0], postId: segments[2] };
-}
-
-const rawList = (() => {
-  try {
-    return readFileSync(join(BOT_DIR, 'POSTS.json'), 'utf8');
-  } catch (err) {
-    fail(`cannot read POSTS.json in ${BOT_DIR}: ${err.message}`);
+  if (address.protocol !== 'https:') return null;
+  if (address.hostname !== 'x.com' && address.hostname !== 'twitter.com') {
+    return null;
   }
-})();
+  const bits = address.pathname.split('/').filter((bit) => bit !== '');
+  if (bits.length !== 3 || bits[1] !== 'status') return null;
+  if (!/^[A-Za-z0-9_]{1,15}$/.test(bits[0])) return null;
+  if (!/^[0-9]{10,25}$/.test(bits[2])) return null;
+  return { owner: bits[0], statusId: bits[2] };
+}
 
-const list = (() => {
+// Read a file or stop with a clear error; callers should not have to
+// repeat the same try/catch for every read.
+function readOrDie(path, what) {
   try {
-    return JSON.parse(rawList);
+    return readFileSync(path, 'utf8');
   } catch (err) {
-    fail(`POSTS.json is not JSON: ${err.message}`);
+    die(`could not read ${what} at ${path}: ${err.message}`);
   }
-})();
-
-if (!list || !Array.isArray(list.posts)) {
-  fail('POSTS.json must look like {"posts": ["https://x.com/<handle>/status/<id>", ...]}');
-}
-if (list.posts.length < 1 || list.posts.length > 4) {
-  fail(`POSTS.json must list 1 to 4 posts, it lists ${list.posts.length}`);
 }
 
-const accounts = new Set();
-const seenIds = new Set();
-for (const link of list.posts) {
-  const parsed = parseStatusLink(link);
-  if (!parsed) fail(`not an X status link: ${String(link)}`);
-  if (seenIds.has(parsed.postId)) fail(`post listed twice: ${parsed.postId}`);
-  seenIds.add(parsed.postId);
-  accounts.add(parsed.account);
-}
-if (accounts.size !== 1) {
-  fail(`every post must come from one X account, found: ${[...accounts].join(', ')}`);
+function main() {
+  const original = readOrDie(join(SOURCE_DIR, 'POSTS.json'), 'POSTS.json');
+
+  let parsed;
+  try {
+    parsed = JSON.parse(original);
+  } catch (err) {
+    die(`POSTS.json is not valid JSON: ${err.message}`);
+  }
+  if (!parsed || !Array.isArray(parsed.posts)) {
+    die('POSTS.json must be an object like {"posts": ["https://x.com/<handle>/status/<id>", ...]}');
+  }
+  if (parsed.posts.length < 1 || parsed.posts.length > 4) {
+    die(`POSTS.json must name 1 to 4 posts, but it names ${parsed.posts.length}`);
+  }
+
+  const owners = new Set();
+  const idsSeen = new Set();
+  for (const entry of parsed.posts) {
+    const split = splitEntry(entry);
+    if (split === null) die(`entry is not an X status address: ${String(entry)}`);
+    if (idsSeen.has(split.statusId)) {
+      die(`the same post appears twice: ${split.statusId}`);
+    }
+    idsSeen.add(split.statusId);
+    owners.add(split.owner);
+  }
+  if (owners.size !== 1) {
+    die(`all posts must belong to one X account, found: ${[...owners].join(', ')}`);
+  }
+
+  mkdirSync(DEST_DIR, { recursive: true });
+  const outPath = join(DEST_DIR, 'POSTS.json');
+  try {
+    copyFileSync(join(SOURCE_DIR, 'POSTS.json'), outPath);
+  } catch (err) {
+    die(`could not write the copy to ${outPath}: ${err.message}`);
+  }
+
+  // Prove the copy is complete by comparing it with the source, character
+  // for character, and by re-parsing it to confirm the post count survived.
+  const back = readOrDie(outPath, 'the copied POSTS.json');
+  if (back !== original) die('the copied POSTS.json is not identical to the original');
+  if (JSON.parse(back).posts.length !== parsed.posts.length) {
+    die('the copied POSTS.json lost or gained posts');
+  }
+
+  console.log(`bounty: ${BOUNTY_SLUG}`);
+  console.log(`pool floor: ${POOL_START}`);
+  console.log(`play code: ${CODE}`);
+  console.log(`x account: @${[...owners][0]}`);
+  console.log(`posts: ${parsed.posts.length}`);
+  for (const entry of parsed.posts) console.log(` - ${entry}`);
+  console.log(`wrote ${outPath}`);
 }
 
-mkdirSync(OUTPUT_DIR, { recursive: true });
-const destination = join(OUTPUT_DIR, 'POSTS.json');
-try {
-  copyFileSync(join(BOT_DIR, 'POSTS.json'), destination);
-} catch (err) {
-  fail(`cannot write ${destination}: ${err.message}`);
-}
-
-// Read the copy back and compare it with the original, byte for byte, so a
-// truncated or altered file can never pass as a good entry.
-let copiedBack;
-try {
-  copiedBack = readFileSync(destination, 'utf8');
-} catch (err) {
-  fail(`cannot read back ${destination}: ${err.message}`);
-}
-if (copiedBack !== rawList) fail('the copied POSTS.json differs from the original');
-if (JSON.parse(copiedBack).posts.length !== list.posts.length) {
-  fail('the copied POSTS.json lists a different number of posts');
-}
-
-console.log(`bounty: ${BOUNTY}`);
-console.log(`pool floor: ${FLOOR_POST}`);
-console.log(`play code: ${PLAY_CODE}`);
-console.log(`x account: @${[...accounts][0]}`);
-console.log(`posts: ${list.posts.length}`);
-for (const link of list.posts) console.log(` - ${link}`);
-console.log(`wrote ${destination}`);
+main();
